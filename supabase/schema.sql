@@ -136,9 +136,10 @@ for select to authenticated
 using (user_id = auth.uid() or public.is_admin());
 
 drop policy if exists "wallets_admin_manage" on public.wallets;
-create policy "wallets_admin_manage" on public.wallets
-for all to authenticated
-using (public.is_admin()) with check (public.is_admin());
+drop policy if exists "wallets_admin_read" on public.wallets;
+create policy "wallets_admin_read" on public.wallets
+for select to authenticated
+using (public.is_admin());
 
 drop policy if exists "transactions_read_self_or_admin" on public.wallet_transactions;
 create policy "transactions_read_self_or_admin" on public.wallet_transactions
@@ -146,9 +147,7 @@ for select to authenticated
 using (user_id = auth.uid() or public.is_admin());
 
 drop policy if exists "transactions_admin_insert" on public.wallet_transactions;
-create policy "transactions_admin_insert" on public.wallet_transactions
-for insert to authenticated
-with check (public.is_admin());
+-- Ledger rows are written only by the audited adjust_wallet_balance() function.
 
 drop policy if exists "settings_read_all" on public.app_settings;
 create policy "settings_read_all" on public.app_settings
@@ -169,6 +168,60 @@ drop policy if exists "audit_admin_insert" on public.admin_audit_logs;
 create policy "audit_admin_insert" on public.admin_audit_logs
 for insert to authenticated
 with check (public.is_admin());
+
+
+-- Safe, atomic, audited balance adjustment. Never edit wallet balances from a client.
+create or replace function public.adjust_wallet_balance(
+  p_user_id uuid,
+  p_amount bigint,
+  p_reason text
+)
+returns bigint
+language plpgsql
+security definer
+set search_path = public
+as $
+declare
+  v_balance bigint;
+begin
+  if not public.is_admin() then
+    raise exception 'not authorized';
+  end if;
+  if p_amount = 0 or length(trim(coalesce(p_reason, ''))) < 3 then
+    raise exception 'invalid adjustment';
+  end if;
+
+  insert into public.wallets (user_id, balance)
+  values (p_user_id, 0)
+  on conflict (user_id) do nothing;
+
+  select balance into v_balance
+  from public.wallets
+  where user_id = p_user_id
+  for update;
+
+  if v_balance + p_amount < 0 then
+    raise exception 'insufficient balance';
+  end if;
+
+  update public.wallets
+  set balance = balance + p_amount, updated_at = now()
+  where user_id = p_user_id
+  returning balance into v_balance;
+
+  insert into public.wallet_transactions (user_id, amount, reason, created_by)
+  values (p_user_id, p_amount, trim(p_reason), auth.uid());
+
+  insert into public.admin_audit_logs (admin_id, action, target_type, target_id, details)
+  values (auth.uid(), 'wallet_adjustment', 'user', p_user_id::text,
+          jsonb_build_object('amount', p_amount, 'reason', trim(p_reason)));
+
+  return v_balance;
+end;
+$;
+
+revoke all on function public.adjust_wallet_balance(uuid, bigint, text) from public;
+grant execute on function public.adjust_wallet_balance(uuid, bigint, text) to authenticated;
 
 -- Create profile and wallet for each newly registered account.
 create or replace function public.handle_new_user()
